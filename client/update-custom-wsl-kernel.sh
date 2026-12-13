@@ -1058,18 +1058,21 @@ build_github_source_release() {
 ensure_builder_repo() {
     local corrupt_cache
 
-    # A prior interrupted clone or external cleanup can leave a .git directory
-    # without the metadata required for Git to recognize the worktree. Checking
-    # only for $BUILDER_DIR/.git makes the subsequent fetch fail with the vague
-    # "not a git repository" error. Require both a real worktree and origin.
+    # A prior interrupted clone or external cleanup (such as systemd-tmpfiles
+    # aging files out of /var/tmp) can leave a .git directory missing metadata,
+    # objects, or tracked files. Require a real worktree, origin remote, and a
+    # clean fetch + reset to origin/main; otherwise preserve the broken cache
+    # and clone fresh.
     if [[ -d "$BUILDER_DIR" ]] \
         && [[ "$(git -C "$BUILDER_DIR" rev-parse --is-inside-work-tree 2>/dev/null || true)" == "true" ]] \
         && git -C "$BUILDER_DIR" remote get-url origin >/dev/null 2>&1; then
         info "Updating local builder repo: $BUILDER_DIR"
-        git -C "$BUILDER_DIR" fetch --prune origin
-        git -C "$BUILDER_DIR" checkout -q main
-        git -C "$BUILDER_DIR" pull --ff-only origin main
-        return 0
+        if git -C "$BUILDER_DIR" fetch --prune origin \
+            && git -C "$BUILDER_DIR" checkout -q -f -B main origin/main \
+            && [[ -x "$BUILDER_DIR/scripts/port-wsl-kernel.sh" ]]; then
+            return 0
+        fi
+        warn "Failed to update local builder repo cleanly; will re-clone a fresh checkout."
     fi
 
     # Treat this path as a disposable cache, but preserve an invalid entry for
