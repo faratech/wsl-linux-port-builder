@@ -330,9 +330,67 @@ sys.exit(status)
 PY
 }
 
+# Resolve conflict hunks where ours deleted the entire merge-base block and
+# theirs kept the base block verbatim while prepending or appending new lines:
+# keep only theirs' adjacent insertion so the deleted base lines are not
+# revived. Refuses any other hunk (including modifications to the deleted
+# block) and leaves diff3 markers in place for manual inspection.
+resolve_delete_insert_conflicts() {
+    local work="$1"
+    shift
+    git -C "$work" checkout --conflict=diff3 -- "$@" || return 1
+    python3 - "$work" "$@" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+status = 0
+
+for name in sys.argv[2:]:
+    path = root / name
+    lines = path.read_text().splitlines(keepends=True)
+    out = []
+    unresolved = 0
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("<<<<<<< "):
+            out.append(lines[i])
+            i += 1
+            continue
+        start = i + 1
+        hunk = {"ours": [], "base": [], "theirs": []}
+        side = "ours"
+        i += 1
+        while i < len(lines) and not lines[i].startswith(">>>>>>> "):
+            if lines[i].startswith("||||||| "):
+                side = "base"
+            elif lines[i].rstrip("\n") == "=======":
+                side = "theirs"
+            else:
+                hunk[side].append(lines[i])
+            i += 1
+        i += 1
+        ours, base, theirs = hunk["ours"], hunk["base"], hunk["theirs"]
+        n = len(base)
+        if not ours and n > 0 and len(theirs) > n and theirs[-n:] == base:
+            out.extend(theirs[:-n])
+        elif not ours and n > 0 and len(theirs) > n and theirs[:n] == base:
+            out.extend(theirs[n:])
+        else:
+            print(f"{name}:{start}: conflict hunk is not a pure deletion vs adjacent insertion", file=sys.stderr)
+            unresolved += 1
+    if unresolved:
+        status = 1
+    else:
+        path.write_text("".join(out))
+
+sys.exit(status)
+PY
+}
+
 resolve_known_conflicts() {
     local work="$1"
-    local -a take_ours=() take_superset=()
+    local -a take_ours=() take_superset=() take_delete_insert=()
     mapfile -t conflicts < <(git -C "$work" diff --name-only --diff-filter=U | sort)
     [[ ${#conflicts[@]} -gt 0 ]] || return 0
 
@@ -340,6 +398,14 @@ resolve_known_conflicts() {
         case "$file" in
             Makefile|arch/x86/kernel/cpu/mshyperv.c|drivers/hv/Kconfig|drivers/hv/Makefile)
                 take_ours+=("$file")
+                ;;
+            # Linux >= 7.3 removed the arm64 paravirt_steal_* definitions from
+            # arch/arm64/kernel/paravirt.c, while Microsoft >= 6.18.64.2 adds
+            # DEFINE_STATIC_KEY_FALSE(virt_spin_lock_key) right above them.
+            # Keep Microsoft's addition without reviving the removed steal-clock
+            # symbols.
+            arch/arm64/kernel/paravirt.c)
+                take_delete_insert+=("$file")
                 ;;
             # Linux >= 7.3 and Microsoft >= 6.18.58.1 both add netvsc_wq, and
             # Microsoft adds netvsc_wait_for_nvsp_response() right after it.
@@ -359,6 +425,10 @@ resolve_known_conflicts() {
     if [[ ${#take_superset[@]} -gt 0 ]]; then
         resolve_superset_conflicts "$work" "${take_superset[@]}" \
             || die "Could not auto-resolve WSL/Linux merge conflict in ${take_superset[*]}"
+    fi
+    if [[ ${#take_delete_insert[@]} -gt 0 ]]; then
+        resolve_delete_insert_conflicts "$work" "${take_delete_insert[@]}" \
+            || die "Could not auto-resolve WSL/Linux merge conflict in ${take_delete_insert[*]}"
     fi
     if [[ ${#take_ours[@]} -gt 0 ]]; then
         git -C "$work" checkout --ours -- "${take_ours[@]}"

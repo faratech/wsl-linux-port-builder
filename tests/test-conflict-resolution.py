@@ -69,6 +69,38 @@ if (resolve_known_conflicts "$PWD") 2>err; then
 fi
 grep -q 'not a superset' err
 grep -q '^|||||||' "$f"
-printf 'PASS: SCRIPT superset resolution, unknown file refusal, delete/modify refusal\n'
+
+# Linux >= 7.3 deleting paravirt_steal_* while Microsoft >= 6.18.64.2 inserts
+# DEFINE_STATIC_KEY_FALSE(virt_spin_lock_key) right above them.
+git checkout -qf "$base"
+mkdir -p arch/arm64/kernel
+p=arch/arm64/kernel/paravirt.c
+printf '#include <asm/paravirt.h>\n#include <asm/smp_plat.h>\n\nstruct static_key paravirt_steal_enabled;\nDEFINE_STATIC_CALL(pv_steal_clock, native_steal_clock);\n\nstruct pv_time_stolen_time_region {\n' > "$p"
+git add "$p" && git commit -qm 'paravirt base' && pbase=$(git rev-parse HEAD)
+printf '#include <asm/paravirt.h>\n#include <asm/smp_plat.h>\n\nstruct pv_time_stolen_time_region {\n' > "$p"
+git commit -qam 'linux deletes paravirt_steal' && plinux=$(git rev-parse HEAD)
+git checkout -q "$pbase"
+printf '#include <asm/paravirt.h>\n#include <asm/qspinlock.h>\n#include <asm/smp_plat.h>\n\nDEFINE_STATIC_KEY_FALSE(virt_spin_lock_key);\n\nstruct static_key paravirt_steal_enabled;\nDEFINE_STATIC_CALL(pv_steal_clock, native_steal_clock);\n\nstruct pv_time_stolen_time_region {\n' > "$p"
+git commit -qam 'wsl adds virt_spin_lock_key' && pwsl=$(git rev-parse HEAD)
+
+git checkout -q "$plinux"
+git merge-recursive "$pbase" -- HEAD "$pwsl" >/dev/null 2>&1 && { echo 'Expected paravirt.c conflict' >&2; exit 1; }
+resolve_known_conflicts "$PWD"
+[[ -z "$(git diff --name-only --diff-filter=U)" ]]
+expected_p=$(printf '#include <asm/paravirt.h>\n#include <asm/qspinlock.h>\n#include <asm/smp_plat.h>\n\nDEFINE_STATIC_KEY_FALSE(virt_spin_lock_key);\n\nstruct pv_time_stolen_time_region {\n')
+[[ "$(cat "$p")" == "$expected_p" ]]
+
+# Modifying the deleted block in paravirt.c must still be refused.
+git checkout -qf "$pbase"
+printf '#include <asm/paravirt.h>\n#include <asm/qspinlock.h>\n#include <asm/smp_plat.h>\n\nDEFINE_STATIC_KEY_FALSE(virt_spin_lock_key);\n\nstruct static_key paravirt_steal_enabled_changed;\nDEFINE_STATIC_CALL(pv_steal_clock, native_steal_clock);\n\nstruct pv_time_stolen_time_region {\n' > "$p"
+git commit -qam 'wsl modifies deleted block' && pwsl_mod=$(git rev-parse HEAD)
+git checkout -q "$plinux"
+git merge-recursive "$pbase" -- HEAD "$pwsl_mod" >/dev/null 2>&1 && { echo 'Expected paravirt.c modify conflict' >&2; exit 1; }
+if (resolve_known_conflicts "$PWD") 2>err; then
+    echo 'Expected paravirt.c delete/modify conflict to be refused' >&2; exit 1
+fi
+grep -q 'not a pure deletion vs adjacent insertion' err
+grep -q '^|||||||' "$p"
+printf 'PASS: SCRIPT superset + delete/insert resolution, unknown file refusal, delete/modify refusal\n'
 '''.replace('FAIL_FN', fail_fn).replace('SCRIPT', script_name)
         subprocess.run(['bash', '-c', test], cwd=path, check=True)
