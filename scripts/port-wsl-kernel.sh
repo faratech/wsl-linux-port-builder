@@ -388,9 +388,66 @@ sys.exit(status)
 PY
 }
 
+# Resolve conflict hunks where both sides added the same lines and Linux only
+# renamed an identifier: keep ours when it equals theirs after applying the
+# rename. Refuses any other hunk and leaves diff3 markers in place for manual
+# inspection.
+resolve_renamed_conflicts() {
+    local work="$1" old="$2" new="$3"
+    shift 3
+    git -C "$work" checkout --conflict=diff3 -- "$@" || return 1
+    python3 - "$work" "$old" "$new" "$@" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+old = re.compile(r"\b" + re.escape(sys.argv[2]) + r"\b")
+new = sys.argv[3]
+status = 0
+
+for name in sys.argv[4:]:
+    path = root / name
+    lines = path.read_text().splitlines(keepends=True)
+    out = []
+    unresolved = 0
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("<<<<<<< "):
+            out.append(lines[i])
+            i += 1
+            continue
+        start = i + 1
+        hunk = {"ours": [], "base": [], "theirs": []}
+        side = "ours"
+        i += 1
+        while i < len(lines) and not lines[i].startswith(">>>>>>> "):
+            if lines[i].startswith("||||||| "):
+                side = "base"
+            elif lines[i].rstrip("\n") == "=======":
+                side = "theirs"
+            else:
+                hunk[side].append(lines[i])
+            i += 1
+        i += 1
+        ours, base, theirs = hunk["ours"], hunk["base"], hunk["theirs"]
+        if ours and not base and ours == [old.sub(new, line) for line in theirs]:
+            out.extend(ours)
+        else:
+            print(f"{name}:{start}: conflict hunk is not a pure {sys.argv[2]} -> {new} rename", file=sys.stderr)
+            unresolved += 1
+    if unresolved:
+        status = 1
+    else:
+        path.write_text("".join(out))
+
+sys.exit(status)
+PY
+}
+
 resolve_known_conflicts() {
     local work="$1"
-    local -a take_ours=() take_superset=() take_delete_insert=()
+    local -a take_ours=() take_superset=() take_delete_insert=() take_fuse_rename=()
     mapfile -t conflicts < <(git -C "$work" diff --name-only --diff-filter=U | sort)
     [[ ${#conflicts[@]} -gt 0 ]] || return 0
 
@@ -414,6 +471,11 @@ resolve_known_conflicts() {
             drivers/net/hyperv/netvsc.c)
                 take_superset+=("$file")
                 ;;
+            # Linux >= 7.4 carries the same may_block fix in fuse_file_put() that
+            # Microsoft backported, but renamed FUSE_IS_DAX() to FUSE_IS_VDAX().
+            fs/fuse/file.c)
+                take_fuse_rename+=("$file")
+                ;;
             *)
                 git -C "$work" status --short >&2
                 die "Unknown WSL/Linux merge conflict in $file"
@@ -429,6 +491,10 @@ resolve_known_conflicts() {
     if [[ ${#take_delete_insert[@]} -gt 0 ]]; then
         resolve_delete_insert_conflicts "$work" "${take_delete_insert[@]}" \
             || die "Could not auto-resolve WSL/Linux merge conflict in ${take_delete_insert[*]}"
+    fi
+    if [[ ${#take_fuse_rename[@]} -gt 0 ]]; then
+        resolve_renamed_conflicts "$work" FUSE_IS_DAX FUSE_IS_VDAX "${take_fuse_rename[@]}" \
+            || die "Could not auto-resolve WSL/Linux merge conflict in ${take_fuse_rename[*]}"
     fi
     if [[ ${#take_ours[@]} -gt 0 ]]; then
         git -C "$work" checkout --ours -- "${take_ours[@]}"
