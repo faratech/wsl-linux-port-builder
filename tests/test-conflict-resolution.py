@@ -101,6 +101,36 @@ if (resolve_known_conflicts "$PWD") 2>err; then
 fi
 grep -q 'not a pure deletion vs adjacent insertion' err
 grep -q '^|||||||' "$p"
-printf 'PASS: SCRIPT superset + delete/insert resolution, unknown file refusal, delete/modify refusal\n'
+
+# Linux >= 7.4 has Microsoft's fuse_file_put() may_block fix with FUSE_IS_DAX
+# renamed to FUSE_IS_VDAX. Keep Linux's copy.
+git checkout -qf "$base"
+mkdir -p fs/fuse
+u=fs/fuse/file.c
+printf 'int a;\n\t} else {\n\t\targs->end = fuse_release_end;\n' > "$u"
+git add "$u" && git commit -qm 'fuse base' && ubase=$(git rev-parse HEAD)
+printf 'int a;\n\t} else {\n\t\tif (FUSE_IS_VDAX(ra->inode))\n\t\t\targs->may_block = true;\n\t\targs->end = fuse_release_end;\n' > "$u"
+git commit -qam 'linux vdax' && ulinux=$(git rev-parse HEAD)
+git checkout -q "$ubase"
+printf 'int a;\n\t} else {\n\t\tif (FUSE_IS_DAX(ra->inode))\n\t\t\targs->may_block = true;\n\t\targs->end = fuse_release_end;\n' > "$u"
+git commit -qam 'wsl dax' && uwsl=$(git rev-parse HEAD)
+git checkout -q "$ulinux"
+git merge-recursive "$ubase" -- HEAD "$uwsl" >/dev/null 2>&1 && { echo 'Expected fuse conflict' >&2; exit 1; }
+resolve_known_conflicts "$PWD"
+[[ -z "$(git diff --name-only --diff-filter=U)" ]]
+[[ "$(cat "$u")" == "$(git show "$ulinux:$u")" ]]
+
+# Any difference beyond the rename must still be refused.
+git checkout -qf "$ubase"
+printf 'int a;\n\t} else {\n\t\tif (FUSE_IS_DAX(ra->inode))\n\t\t\targs->may_block = false;\n\t\targs->end = fuse_release_end;\n' > "$u"
+git commit -qam 'wsl different fix' && uwsl2=$(git rev-parse HEAD)
+git checkout -q "$ulinux"
+git merge-recursive "$ubase" -- HEAD "$uwsl2" >/dev/null 2>&1 && { echo 'Expected fuse conflict' >&2; exit 1; }
+if (resolve_known_conflicts "$PWD") 2>err; then
+    echo 'Expected differing fuse hunk to be refused' >&2; exit 1
+fi
+grep -q 'not a pure FUSE_IS_DAX -> FUSE_IS_VDAX rename' err
+grep -q '^|||||||' "$u"
+printf 'PASS: SCRIPT superset + delete/insert + rename resolution, unknown file refusal, delete/modify refusal\n'
 '''.replace('FAIL_FN', fail_fn).replace('SCRIPT', script_name)
         subprocess.run(['bash', '-c', test], cwd=path, check=True)
